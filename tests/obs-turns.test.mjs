@@ -220,11 +220,11 @@ test('HTTP pause and disconnect revoke ownership; resume follows current turn', 
     a.controller.stop();
 });
 
-test('HTTP works through native OBS scene permission without WebSocket API', async () => {
+for (const level of [4, 5]) test(`HTTP native OBS scene switching supports permission ${level}`, async () => {
     const previous = globalThis.window;
     const h = httpFixture(), [a] = h.sources;
     const scenes = [];
-    globalThis.window = { obsstudio: { getControlLevel: callback => callback(4), setCurrentScene: name => scenes.push(name) } };
+    globalThis.window = { obsstudio: { getControlLevel: callback => callback(level), setCurrentScene: name => scenes.push(name) } };
     a.setApi({ isOBS: () => true });
     try {
         a.controller.start(); h.advance(); await tick(); await tick();
