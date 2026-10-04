@@ -1,3 +1,5 @@
+import { ConsumerCoordinator } from './consumer-coordinator.js';
+
 /** Optional OBS scene automation. OBS Utils owns the OBS connection. */
 const NS = 'rollsight-integration';
 const t = (key, args = {}) => game.i18n.format(`ROLLSIGHT.${key}`, args);
@@ -22,8 +24,9 @@ export class ObsTurnController {
         notify = (key, args) => globalThis.ui?.notifications?.warn(t(key, args)),
         setTimer = (...args) => globalThis.setTimeout(...args),
         clearTimer = timer => globalThis.clearTimeout(timer),
-        locks = () => globalThis.navigator?.locks } = {}) {
-        Object.assign(this, { getGame, getApi, getSetting, notify, setTimer, clearTimer, locks });
+        locks = () => globalThis.navigator?.locks,
+        makeCoordinator = options => new ConsumerCoordinator(options) } = {}) {
+        Object.assign(this, { getGame, getApi, getSetting, notify, setTimer, clearTimer, locks, makeCoordinator });
         this.lastTarget = '';
         this.pending = false;
         this.running = false;
@@ -61,6 +64,7 @@ export class ObsTurnController {
     }
     stop() {
         this.active = false;
+        this.stopCoordinator();
         if (this.socketEventsBound) {
             this.socket.off?.('disconnect', this.onSocketDisconnect);
             this.socket.off?.('connect', this.onSocketConnect);
@@ -76,6 +80,7 @@ export class ObsTurnController {
     syncOwnership() {
         if (!this.active) return;
         if (!this.eligible()) {
+            this.stopCoordinator();
             this.releaseLock?.();
             this.releaseLock = null;
             this.owner = false;
@@ -87,7 +92,7 @@ export class ObsTurnController {
         if (this.owner || this.waitingForLock) { this.reconcile(); return; }
         const locks = this.locks();
         if (typeof locks?.request !== 'function') {
-            this.warnOnce('ObsTurnsNoLock');
+            this.startCoordinator();
             return;
         }
         this.waitingForLock = true;
@@ -106,6 +111,35 @@ export class ObsTurnController {
             this.waitingForLock = false;
             if (this.active && this.eligible() && !this.owner) this.scheduleRetry();
         });
+    }
+    // LAN HTTP has no Web Locks. Reuse Foundry's existing authenticated socket
+    // and receiver election, in a separate scope from physical-dice delivery.
+    // Only eligible /stream sources join; the /game camera source never acts.
+    startCoordinator() {
+        if (this.coordinator) return;
+        const game = this.getGame();
+        const socket = game.socket;
+        if (!socket?.on || !socket?.off || !socket?.emit) {
+            this.warnOnce('ObsTurnsNoLock');
+            return;
+        }
+        const coordinator = this.makeCoordinator({
+            socket, scope: `obs-turns:${game.world?.id}:${game.user.id}`,
+            changed: leader => {
+                if (this.coordinator !== coordinator) return;
+                const owned = this.owner;
+                this.owner = leader && this.active && this.eligible();
+                if (!this.owner) this.generation = (this.generation || 0) + 1;
+                else if (!owned) { this.lastTarget = ''; this.reconcile(); }
+            },
+        });
+        this.coordinator = coordinator;
+        coordinator.start();
+    }
+    stopCoordinator() {
+        const coordinator = this.coordinator;
+        this.coordinator = null;
+        coordinator?.stop();
     }
     findCombat() {
         const combats = this.getGame().combats;
