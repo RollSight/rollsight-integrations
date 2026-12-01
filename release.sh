@@ -114,7 +114,7 @@ if command -v gh &>/dev/null; then
     --repo RollSight/rollsight-integrations \
     --title "Foundry module v${NEW_VERSION}" \
     --notes-file "$RELEASE_NOTES_TMP"
-  echo "Done. Foundry users can Check for Updates or install from the manifest URL."
+  echo "GitHub assets published. Foundry directory version posting remains required."
 else
   echo "GitHub CLI (gh) not installed. Create release manually on the PUBLIC repo:"
   echo "  1. Go to https://github.com/RollSight/rollsight-integrations/releases/new"
@@ -123,6 +123,13 @@ else
   echo "  4. Publish"
   echo "  Manifest URL: https://raw.githubusercontent.com/RollSight/rollsight-integrations/main/rollsight-integration/module.json"
 fi
+
+echo "Required before marking Foundry distribution complete:"
+echo "  Sign in to https://foundryvtt.com/me/packages and post v${NEW_VERSION} on the existing rollsight-integration package."
+echo "  Verify the tagged manifest, release notes, compatibility, public listing and in-Foundry update."
+echo "  Posting announces the release to Foundry Discord; use the owner's release authorization."
+echo "  Record evidence and pending checks; keep private release tokens out of logs/screenshots."
+echo "  Checklist: foundry_module/RELEASE.md and docs/PIPELINE.md"
 
 # Cleanup
 rm -f "$RELEASE_NOTES_TMP"
