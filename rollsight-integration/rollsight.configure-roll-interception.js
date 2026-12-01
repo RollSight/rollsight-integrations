@@ -1158,7 +1158,7 @@ class RollSightIntegration {
                         percentileValue = d10pValue + d10Adjusted; // d10p + d10
                     }
                     
-                    parts.push(`d100: ${percentileValue} (d10p: ${d10pValue}, d10: ${d10Value})`);
+                    parts.push(`d100: ${percentileValue} (d10%: ${d10pValue}, d10: ${d10Value})`);
                 }
                 
                 // Handle 2 d20s as advantage/disadvantage
@@ -1174,7 +1174,7 @@ class RollSightIntegration {
                 
                 // Add remaining unpaired d10p dice
                 for (let i = pairsToMake; i < d10pDice.length; i++) {
-                    parts.push(`d10p: ${d10pDice[i].value}`);
+                    parts.push(`d10%: ${d10pDice[i].value}`);
                 }
                 
                 // Add remaining unpaired d10 dice

@@ -2,8 +2,8 @@
 
 On Forge you install via **Manifest URL**. Foundry fetches that URL (your `module.json`), then uses the **download** URL inside it to get the zip. So to test an old version you need a manifest URL that serves that version’s `module.json` **and** that file must point at that version’s zip (not `latest`).
 
-**Current (main) install URL:**  
-`https://raw.githubusercontent.com/RollSight/rollsight-integrations/main/rollsight-integration/module.json`  
+**Current (main) install URL:**
+`https://raw.githubusercontent.com/RollSight/rollsight-integrations/main/rollsight-integration/module.json`
 (The public repo only contains VTT code; see PUBLIC_REPO_SETUP.md.)
 
 ## Quick approach: versioned manifest branches
@@ -68,7 +68,7 @@ Repeat for 1.0.83, 1.0.84, … until you see the version where things break.
 
 ## Requirement: release zips must exist
 
-The **download** URL uses GitHub Releases:  
+The **download** URL uses GitHub Releases:
 `releases/download/v1.0.81/rollsight-integration.zip`
 
 So for each version you want to test (e.g. 1.0.81, 1.0.82), there must be a **Release** on the public repo with tag **v1.0.81** (or v1.0.82, etc.) and an asset **rollsight-integration.zip**. If you’ve been releasing with `release.sh` and `gh`, those releases and zips should already be there. If a version was never released, create that release (and upload the zip) once, then the manifest branch for that version will work.

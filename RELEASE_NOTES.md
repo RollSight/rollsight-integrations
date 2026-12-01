@@ -1,3 +1,7 @@
+## v1.1.94 - 2026-11-30
+
+- d10p → d10%.
+
 ## v1.1.93 - 2026-10-10
 
 - Cancelling a physical-dice request restores the original Foundry chat card. The connection panel shows whether a roll was delivered through chat, a dice prompt, or ignored after cancellation.

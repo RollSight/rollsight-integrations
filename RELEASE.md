@@ -1,6 +1,6 @@
 # Foundry Module Release (Simple Pipeline)
 
-**One command.** Foundry needs a **public** repo; your main repo (rollsight) stays private. The public repo is **rollsight-integrations**. Manifest uses raw GitHub (no CDN cache).
+Foundry needs a **public** repo; your main repo (rollsight) stays private. The public repo is **rollsight-integrations**. Manifest uses raw GitHub (no CDN cache). Publishing the assets and posting the version to Foundry's package directory are separate required release steps.
 
 ## Install manifest URL (for Foundry)
 
@@ -32,6 +32,31 @@ That script:
 
 **Without GitHub CLI:** After the script pushes, create a release on the **public** repo: https://github.com/RollSight/rollsight-integrations/releases/new — tag `vX.Y.Z`, upload `foundry_module/rollsight-integration.zip`.
 
+## Required Foundry directory version posting
+
+After the tested assets are public, complete the [central Foundry package
+checklist](../docs/PIPELINE.md#foundry-package-updates-are-part-of-every-module-release)
+for **every new module version**. The release script does not post this record.
+
+1. With owner release authorization, sign in to https://foundryvtt.com/me/packages
+   and manage the existing `rollsight-integration` package. Do not submit a duplicate
+   package for an update. A genuinely new module needs its own submission/approval.
+2. Post the exact released version. Carefully fill out and verify the immutable
+   tagged manifest URL, release-notes URL and minimum/verified Foundry versions.
+   Use the published tag's manifest, for example
+   `https://raw.githubusercontent.com/RollSight/rollsight-integrations/vX.Y.Z/rollsight-integration/module.json`,
+   after verifying it resolves to the intended version and tested ZIP.
+3. Verify the public package listing, then installation/update and relevant roll
+   delivery inside Foundry. Record the version/record ID, source SHA, ZIP hash,
+   URLs, posting time and acceptance evidence. Keep pending/deferred checks visible.
+   Protect any private release token; never include it in logs or screenshots.
+
+Foundry Support confirmed on October 26, 2026 that posting a version makes it
+available for installation inside Foundry and posts a release announcement to
+Foundry's Discord. GitHub publication alone is not completion of directory
+distribution. If the module is unchanged in a desktop release, record its existing
+version rather than publishing an artificial update.
+
 ## First-time setup
 
 - **Remote `rollsight-integrations`:** Add the public repo if needed: `git remote add rollsight-integrations https://github.com/RollSight/rollsight-integrations.git`
@@ -42,8 +67,8 @@ That script:
 
 | Before | After |
 |--------|--------|
-| Push to origin, then push to rollsight-integrations by hand | One command: push to rollsight-integrations + optional origin |
+| Push to origin, then push to rollsight-integrations by hand | Script publishes assets; required Foundry directory posting follows |
 | Manifest from jsDelivr, cache issues | Manifest from raw GitHub (rollsight-integrations main) |
-| Bump version, build zip, commit, push, create release, upload zip by hand | `./foundry_module/release.sh` (or `-y`) |
+| Bump version, build zip, commit, push, create release, upload zip by hand | `./foundry_module/release.sh` (or `-y`), then complete the Packages checklist |
 
 **Why two repos?** Foundry (and users) need a **public** repo to fetch the manifest and zip. Your main repo (rollsight) stays **private**. The release script pushes to the public repo and creates the release there.
