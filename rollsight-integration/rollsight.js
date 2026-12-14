@@ -11,17 +11,40 @@ import { correlatedReplayPayloads, mergeReplayPayloads } from './replay-correlat
 import { registerObsTurnAutomation } from './obs-turns.js';
 
 export const NS = 'rollsight-integration';
+const CHAT_HISTORY_LIMIT = 500;
 export const t = (key, args = {}) => game.i18n.format(`ROLLSIGHT.${key}`, args);
 const notify = key => globalThis.ui?.notifications?.warn(t(key));
 const shortCode = value => /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/i.test(value);
 const playerCode = value => shortCode(value) || /^rs_u_.{19,}$/.test(value);
 const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// Compare the contents of an already identified physical card, never use the
+// total as its identity. Foundry may expose a Roll or serialized message data.
+function cardAudience(message, route) {
+    if (!Array.isArray(message.whisper) || !message.whisper.every(id => typeof id === 'string') ||
+        typeof message.blind !== 'boolean') return null;
+    return JSON.stringify([route.token, route.since, route.visibility, message.blind, [...message.whisper].sort()]);
+}
+
+function chatDiceKey(roll) {
+    if (typeof roll === 'string') {
+        try { roll = JSON.parse(roll); } catch { return null; }
+    }
+    const data = roll?.toJSON?.() ?? roll;
+    if (!Array.isArray(data?.terms) || !Number.isFinite(data.total)) return null;
+    return JSON.stringify([data.formula, data.total, data.terms.map(term => [
+        term?.operator, term?.faces,
+        term?.results?.map?.(result => [result?.result, result?.active !== false])
+    ])]);
+}
+
 export class RollSightIntegration {
     constructor() {
         this.session = new RollSession({ notify, changed: () => this.refreshPrompts(), acceptManual: () => this.setting('replaceManualDialog') });
         this.relay = new CloudRelay({ deliver: (...args) => this.deliver(...args), status: key => this.setStatus(key), checkpoint: seq => this.coordinator?.checkpoint(seq) });
         this.history = new Map();
+        this.cardAudiences = new WeakMap();
+        this.amendmentRetries = new Map();
         this.deliveryQueue = Promise.resolve();
         this.status = 'Disconnected';
         this.generation = 0;
@@ -46,8 +69,14 @@ export class RollSightIntegration {
         Hooks.callAll?.('rollsightConnectionChanged');
     }
     setDestination(destination) { this.session.setDestination(destination); }
-    isConnected() { return this.session.active && this.status === 'Connected'; }
+    isConnected() { return this.status === 'Connected' && this.pairedPlayerActive(); }
     init() {
+        Hooks.on('dnd5e.postRollConfiguration', (rolls, _config, _dialog, message) => {
+            if (game.system?.id !== 'dnd5e' || !Array.isArray(rolls) || !message) return;
+            for (const roll of rolls) {
+                if (roll && typeof roll === 'object') this.session.messageConfigs.set(roll, message);
+            }
+        });
         Hooks.on('renderRollResolver', (resolver, element) => {
             if (this.session.track(resolver)) this.renderPrompt(resolver, element);
             this.refreshPrompts();
@@ -90,6 +119,7 @@ export class RollSightIntegration {
         this.lastDelivery = null;
         this.proofs.clear();
         this.history.clear();
+        this.amendmentRetries.clear();
         this.setStatus('Disconnected');
     }
     scheduleReconnect() {
@@ -102,6 +132,7 @@ export class RollSightIntegration {
         this.disconnect();
         if (!this.setting('playerActive') || !game.user) return;
         const generation = this.generation;
+        this.activeWorld = game.world?.id;
         this.session.join(game.user.id);
         if (this.setting('desktopBridgePoll')) { this.setStatus('LegacyExtensionWarning'); return; }
         try {
@@ -109,7 +140,9 @@ export class RollSightIntegration {
             const bearer = await this._autoProvisionPlayerCodeOnly();
             if (generation !== this.generation || !bearer) return;
             // Only the derived scope is announced on Foundry's socket; keep relay credentials out of peer coordination.
-            const scope = await this.scopeHash([game.world?.id, game.user.id, this.apiBase, bearer]);
+            // Older tabs cannot consume scoped events. Keep their elections,
+            // browser locks and cursor checkpoints out of this cohort.
+            const scope = await this.scopeHash(['scoped-audience-v1', game.world?.id, game.user.id, this.apiBase, bearer]);
             if (generation !== this.generation) return;
             this.currentPlayerCode = bearer;
             this.setStatus('Connecting');
@@ -122,7 +155,12 @@ export class RollSightIntegration {
                         void this.relay.start({ base: this.apiBase, bearer, scope,
                             sinceTime: this.session.startedAt, sinceSeq: coordinator.cursor,
                             deliveryState: busy => coordinator.setBusy(busy) });
-                    } else this.setStatus('AnotherTab');
+                    } else {
+                        // A returning socket/tab must answer a new selection.
+                        this.session.selection = null;
+                        this.session.selectionSince = this.session.now();
+                        this.setStatus(game.socket?.connected ? 'AnotherTab' : 'Reconnecting');
+                    }
                 }
             });
             coordinator.setPriority(this.session.selected ? 2 : this.session.requests.size ? 1 : 0);
@@ -260,19 +298,60 @@ export class RollSightIntegration {
             const formula = root?.querySelector?.('.rollsight-request-formula');
             if (formula) formula.textContent = requestedPhysicalDice(resolver, this.session.acceptManual());
             const text = root?.querySelector?.('.rollsight-request-status');
-            if (text) text.textContent = t(this.session.destination === 'chat' ? 'ReceiveChat' : this.session.selected === resolver ? 'ReadyToRoll' : 'WaitingTurn', { formula: resolver.roll?.formula ?? '' });
+            const status = this.session.destination === 'chat' ? 'ReceiveChat'
+                : this.session.selected !== resolver ? 'WaitingTurn'
+                : !this.session.requestVisibility(resolver.roll) ? 'UnknownVisibility' : 'ReadyToRoll';
+            if (text) text.textContent = t(status, { formula: resolver.roll?.formula ?? '' });
+            const submit = root?.querySelector?.('button[type="submit"]');
+            if (submit &&
+                [...root.querySelectorAll('label[data-method] > input')].some(input => input.value !== '')) {
+                const label = t('RollRemaining');
+                const icon = submit.querySelector('i');
+                submit.replaceChildren(...(icon ? [icon] : []), root.ownerDocument.createTextNode(label));
+                submit.setAttribute('aria-label', label);
+            }
         }
+    }
+    pairedPlayerActive() {
+        return this.session.active && game.socket?.connected === true && game.user?.active !== false &&
+            !!this.currentPlayerCode && !!this.session.userId &&
+            game.user?.id === this.session.userId && !!this.activeWorld && this.activeWorld === game.world?.id;
+    }
+    acceptsChat() {
+        return this.session.destination === 'chat' || this.setting('fallbackToChat');
+    }
+    currentAudience() {
+        if (!this.pairedPlayerActive()) return null;
+        let mode;
+        for (const key of ['messageMode', 'rollMode']) {
+            try { mode = game.settings.get('core', key); if (mode) break; } catch (_) {}
+        }
+        const route = this.session.audience(mode);
+        // A paired client can decline a voluntary roll without rejecting a pending resolver.
+        return route?.kind === 'chat' && !this.acceptsChat() ? null : route;
+    }
+    matchesAudience(data) {
+        const route = data.audience;
+        const live = this.currentAudience();
+        return live && route && data._rollsightRoom?.recipient_user_id === this.session.userId
+            && route.token === live.token && route.kind === live.kind && route.visibility === live.visibility
+            && route.since === live.since && Number.isSafeInteger(data.timestamp) && data.timestamp > live.since
+            && data.timestamp <= Date.now() + 5000 && Date.now() - data.timestamp < 120000;
     }
     handleRoll(data, current = () => true, retryOnFailure = false) {
         const epoch = this.session.epoch;
         const work = this.deliveryQueue.then(async () => {
             if (!current() || epoch !== this.session.epoch) return null;
+            if ((data.audience || this.currentPlayerCode) && !this.matchesAudience(data)) {
+                this.reportDelivery('DeliveryIgnored');
+                return null;
+            }
             if (!this.session.accept(data)) { this.reportDelivery(this.session.lastOutcome); return null; }
             const pending = this.session.destination === 'chat' ? null : this.session.requests.get(this.session.selected);
             // Preparation has no resolver side effects and may safely be retried.
             let result, resolverAttempted = false;
             try {
-                const proof = rollReplaySerializablePayload(data);
+                const proof = data.audience ? null : rollReplaySerializablePayload(data);
                 const previousProof = pending && this.proofs.get(pending.id);
                 const previousRequestId = pending?.resolver.roll?.options?.rollsightRequestId;
                 const previousPayloads = pending?.resolver.roll?.options?.rollsightReplayPayloads;
@@ -308,7 +387,7 @@ export class RollSightIntegration {
                 const roll = result.request.resolver.roll;
                 if (roll?.options) {
                     roll.options.rollsightRequestId = result.request.id;
-                    const proof = rollReplaySerializablePayload(data);
+                    const proof = data.audience ? null : rollReplaySerializablePayload(data);
                     if (proof) this.proofs.set(result.request.id, mergeReplayPayloads(this.proofs.get(result.request.id), proof));
                     while (this.proofs.size > 100) this.proofs.delete(this.proofs.keys().next().value);
                 }
@@ -324,7 +403,8 @@ export class RollSightIntegration {
                 this.reportDelivery(this.session.lastOutcome);
                 return roll;
             }
-            if (result.blocked || (this.session.destination !== 'chat' && !this.setting('fallbackToChat'))) {
+            if (data.audience?.kind === 'request') return null;
+            if (result.blocked || !this.acceptsChat()) {
                 this.reportDelivery(result.blocked ? this.session.lastOutcome : 'DeliveryIgnored');
                 return null;
             }
@@ -345,7 +425,8 @@ export class RollSightIntegration {
             }
             if (data.roll_id && epoch === this.session.epoch) {
                 this.history.set(data.roll_id, message);
-                while (this.history.size > 500) this.history.delete(this.history.keys().next().value);
+                if (data.audience) this.cardAudiences.set(message, cardAudience(message, data.audience));
+                while (this.history.size > CHAT_HISTORY_LIMIT) this.history.delete(this.history.keys().next().value);
             }
             return roll;
         });
@@ -354,9 +435,36 @@ export class RollSightIntegration {
     }
     async deliver(envelope, deliveryId, current = () => true) {
         if (!current() || !this.session.active) return;
+        if (envelope.blind || envelope.private || envelope.whisper ||
+            (envelope.visibility !== undefined && envelope.visibility !== 'public')) return;
         const meta = { _deliveryId: deliveryId, _rollsightBridgeTs: envelope.timestamp, _rollsightRoom: envelope._rollsightRoom };
-        if (envelope.type === 'roll') await this.handleRoll({ ...envelope.roll, ...meta }, current, true);
-        else if (envelope.type === 'amendment' && this.session.accept(meta)) await this.handleAmendment(envelope.amendment);
+        if (envelope.type === 'audience_probe') {
+            if (!this.pairedPlayerActive() || typeof envelope.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(envelope.nonce) ||
+                envelope._rollsightRoom?.recipient_user_id !== this.session.userId ||
+                !Number.isSafeInteger(envelope.timestamp) || envelope.timestamp < this.session.startedAt ||
+                Math.abs(Date.now() - envelope.timestamp) > 10000) return;
+            const audience = this.currentAudience();
+            const response = await fetch(this.apiBase + '/rollsight-room/publish', {
+                method: 'POST', credentials: 'omit', redirect: 'error',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ player_key: this.currentPlayerCode, envelope: {
+                    type: 'audience_reply', nonce: envelope.nonce, timestamp: Date.now(), audience
+                } })
+            });
+            if (!response.ok) throw new Error('Audience reply rejected');
+            return;
+        }
+        const scopedRoll = envelope.type === 'scoped_roll_v1';
+        const scopedEdit = envelope.type === 'scoped_amendment_v1';
+        if ((scopedRoll && !envelope.roll?.audience) || (scopedEdit && !envelope.amendment?.audience)) return;
+        if (this.currentPlayerCode && ((envelope.type === 'roll' && !envelope.roll?.audience) ||
+            (envelope.type === 'amendment' && !envelope.amendment?.audience))) {
+            this.reportDelivery('UpdateDesktop');
+            notify('UpdateDesktop');
+            return;
+        }
+        if (scopedRoll || envelope.type === 'roll') await this.handleRoll({ ...envelope.roll, ...meta }, current, true);
+        else if (scopedEdit || envelope.type === 'amendment') await this.handleAmendment(envelope.amendment, meta, current);
         else if (envelope.type === 'chat_text' && this.session.accept(meta)) await this.postChatTextFromBridge(envelope.content);
     }
     createFoundryRoll(data) {
@@ -386,13 +494,16 @@ export class RollSightIntegration {
         const ChatMessage = game.messages.documentClass;
         const mode = this.coreRollMode();
         const id = await deliveryMessageId(game.world?.id, game.user.id, data.roll_id || data._deliveryId);
+        if (data.audience && !this.matchesAudience(data)) return null;
         const existing = game.messages.get(id);
         if (existing) return existing;
         const messageData = await roll.toMessage({
             speaker: ChatMessage.getSpeaker(),
-            flags: { [NS]: { rollId: data.roll_id, source: 'rollsight', rollReplayPayload: rollReplaySerializablePayload(data) } }
+            flags: { [NS]: { rollId: data.roll_id, source: 'rollsight', rollReplayPayload:
+                data.audience && data.audience.visibility !== 'public' ? null : rollReplaySerializablePayload(data) } }
         }, Number(game.release?.generation ?? String(game.version).split('.')[0]) >= 14
             ? { messageMode: mode, create: false } : { rollMode: mode, create: false });
+        if (data.audience && !this.matchesAudience(data)) return null;
         messageData._id = id;
         try {
             return await ChatMessage.create(messageData, { keepId: true });
@@ -412,13 +523,66 @@ export class RollSightIntegration {
         }
         return Number(game.release?.generation ?? String(game.version).split('.')[0]) >= 14 ? 'public' : 'publicroll';
     }
-    async handleAmendment(data) {
-        if (!this.session.active || !data?.roll_id) return;
-        const message = this.history.get(data.roll_id);
-        // Amend only our own unsolicited card, never a system roll or another player's message.
-        if (!message || (message.author?.id ?? message.user?.id ?? message.user) !== game.user.id || !message.isOwner) return;
-        const roll = this.createFoundryRoll(data.corrected);
-        if (roll) await message.update({ rolls: [roll.toJSON()] });
+    handleAmendment(data, meta = null, current = () => true) {
+        const epoch = this.session.epoch;
+        // Queue behind the original post and any pending edits. A duplicate
+        // cannot advance the relay cursor while the first edit is unresolved.
+        const work = this.deliveryQueue.then(async () => {
+            if (!current() || epoch !== this.session.epoch || !this.session.active || !data?.roll_id) return;
+            if ((this.currentPlayerCode && !data.audience) ||
+                (data.audience && (!this.pairedPlayerActive() || data.audience.kind !== 'chat' ||
+                meta?._rollsightRoom?.recipient_user_id !== this.session.userId ||
+                data.audience.token !== this.session.selection))) return;
+            if (meta && !this.session.accept(meta)) return;
+            const eventId = meta?._deliveryId;
+            const retry = this.amendmentRetries.get(eventId);
+            this.amendmentRetries.delete(eventId);
+            const message = this.history.get(data.roll_id);
+            const flags = message?.flags?.[NS];
+            // Only the original, still-live unsolicited card from this player.
+            if (!message?.isOwner || !game.user?.id || this.session.userId !== game.user.id ||
+                (message.author?.id ?? message.user?.id ?? message.user) !== game.user.id ||
+                flags?.source !== 'rollsight' || flags.rollId !== data.roll_id ||
+                game.messages.get(message.id ?? message._id) !== message) return;
+
+            if (data.audience && (this.activeWorld !== game.world?.id ||
+                !this.cardAudiences.get(message) ||
+                this.cardAudiences.get(message) !== cardAudience(message, data.audience))) return;
+            if (retry && retry.message !== message) return;
+            let before, after;
+            try {
+                const rolls = message.rolls;
+                if (rolls?.length !== 1) return;
+                before = chatDiceKey(rolls[0]);
+                const corrected = this.createFoundryRoll(data.corrected)?.toJSON();
+                after = chatDiceKey(corrected);
+                if (!before || !after) return;
+                if (before === after) return; // includes a lost reply after commit
+                if ((retry?.before && retry.before !== before) || (retry?.after && retry.after !== after)) return;
+                if (data.original && chatDiceKey(this.createFoundryRoll(data.original)) !== before) return;
+                await message.update({ rolls: [corrected] });
+                if (chatDiceKey(message.rolls[0]) !== after) throw new Error('Chat amendment was not applied');
+            } catch (error) {
+                if (epoch !== this.session.epoch) return;
+                if (eventId && !retry) {
+                    // One relay retry, scoped to this exact card and transition.
+                    // Keep the original physical roll receipt intact.
+                    this.amendmentRetries.set(eventId, { message, before, after });
+                    if (this.amendmentRetries.size > CHAT_HISTORY_LIMIT) {
+                        this.amendmentRetries.delete(this.amendmentRetries.keys().next().value);
+                    }
+                    this.session.forget(meta);
+                    throw error;
+                }
+                // A persistent veto must not silently swallow a correction or
+                // indefinitely block every subsequent event in the room.
+                this.reportDelivery('DeliveryError');
+                notify('DeliveryError');
+            }
+        });
+        // Preserve ordering after an error, but let CloudRelay see the rejected work.
+        this.deliveryQueue = work.catch(() => {});
+        return work;
     }
     async postChatTextFromBridge(text) {
         if (!this.session.active || typeof text !== 'string' || !text.trim()) return;

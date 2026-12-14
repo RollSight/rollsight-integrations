@@ -1,5 +1,12 @@
 import { rollDataToFulfillmentPairs, resolverMethods } from './fulfillment-provider.js';
 
+const modes = new Map([
+    ['public', 'public'], ['publicroll', 'public'], ['gmroll', 'private'],
+    ['gm', 'private'], ['private', 'private'], ['blindroll', 'blind'],
+    ['blind', 'blind'], ['selfroll', 'self'], ['self', 'self']
+]);
+const visibilityOf = mode => modes.get(mode) ?? null;
+
 function newRequestId() {
     // Roll options and chat messages can cross client boundaries. A local
     // epoch/serial is not unique when two players open simultaneous prompts.
@@ -13,6 +20,7 @@ export class RollSession {
     constructor({ now = Date.now, notify = () => {}, changed = () => {}, acceptManual = () => true } = {}) {
         Object.assign(this, { now, notify, changed, acceptManual });
         this.requests = new Map();
+        this.messageConfigs = new WeakMap();
         this.seen = new Map();
         this.active = false;
         this.selected = null;
@@ -24,6 +32,8 @@ export class RollSession {
         this.active = true;
         this.userId = userId;
         this.startedAt = this.now();
+        this.selectionSince = this.startedAt;
+        this.selection = null;
         this.changed();
     }
     leave() {
@@ -44,13 +54,19 @@ export class RollSession {
             request = { id: newRequestId(), resolver, createdAt: this.now() };
             this.requests.set(resolver, request);
             // New Foundry requests take priority, including attack-to-damage transitions.
+            this.selection = null;
+            this.selectionSince = request.createdAt;
             this.selected = resolver;
             this.changed();
         }
         return request;
     }
     remove(resolver) {
-        this.requests.delete(resolver);
+        if (!this.requests.delete(resolver)) return;
+        if (this.destination !== 'chat' && this.selected === resolver) {
+            this.selection = null;
+            this.selectionSince = this.cancelledAt = this.now();
+        }
         if (this.selected === resolver) {
             this.selected = [...this.requests.keys()].at(-1) ?? null;
             // Reject throws made before this older request became active again.
@@ -69,15 +85,36 @@ export class RollSession {
     select(resolver) {
         const r = this.requests.get(resolver);
         if (!this.active || !r) return;
-        r.createdAt = this.now();
+        this.selection = null;
+        this.selectionSince = r.createdAt = this.now();
         this.selected = resolver;
         this.changed();
     }
     setDestination(destination) {
         if (!['automatic', 'chat'].includes(destination) || destination === this.destination) return;
         this.destination = destination;
-        this.destinationSince = this.now();
+        this.selection = null;
+        this.selectionSince = this.destinationSince = this.now();
         this.changed();
+    }
+    requestVisibility(roll) {
+        // D&D 5e 6.1 passes the final dialog choice separately from the Roll.
+        // Read the live config by object identity, never infer it from chat defaults.
+        const message = this.messageConfigs.get(roll);
+        const modes = [message?.rollMode, message?.messageMode, roll?.options?.messageMode, roll?.options?.rollMode]
+            .filter(mode => mode != null).map(visibilityOf);
+        if (message?.data?.blind || message?.data?.whisper?.length) return null;
+        return modes.length && modes.every(mode => mode === modes[0]) ? modes[0] : null;
+    }
+    audience(mode) {
+        if (!this.active || !this.userId) return null;
+        const request = this.destination === 'chat' ? null : this.requests.get(this.selected);
+        if (!request && this.destination !== 'chat' && this.requests.size) return null;
+        const visibility = request ? this.requestVisibility(request.resolver.roll) : visibilityOf(mode);
+        if (!visibility) return null;
+        this.selection ??= newRequestId();
+        return { token: this.selection, since: this.selectionSince,
+            kind: request ? 'request' : 'chat', visibility };
     }
     forget(data) {
         if (data.roll_id) this.seen.delete(`roll:${data.roll_id}`);
@@ -106,6 +143,9 @@ export class RollSession {
         if (this.cancelledAt != null && !data.request_id && (!Number.isFinite(ts) || ts <= this.cancelledAt))
             return { blocked: true, consumed: false };
         if (this.destinationSince != null && (!Number.isFinite(ts) || ts <= this.destinationSince))
+            return { blocked: true, consumed: false };
+        if (data.blind || data.private || data.whisper ||
+            (data.visibility !== undefined && data.visibility !== 'public'))
             return { blocked: true, consumed: false };
         if (data.request_id && this.cancelled.has(data.request_id)) return { blocked: true, consumed: false };
         const request = this.destination === 'chat' ? null : this.requests.get(this.selected);

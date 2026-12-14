@@ -344,3 +344,11 @@ Update the module in Foundry Setup, then reload the world and player browser tab
 ## v1.1.57 - 2026-03-27
 
 - 4c7dec6 Cloud relay: player codes, per-player publish, idempotent Supabase SQL
+## v1.1.95 - 2026-12-14
+
+- da1d65d73 Release RollSight 2.0.0
+- 7dfe6d857 Prepare RollSight 1.2.23 with hosted dice atlases and premium 3D workflows
+- 7ac6500bc Migrate active GitHub references to RollSight and preserve repository trust
+- f28b9909f Prepare Foundry 1.1.93 delivery compatibility candidate
+- af4aec46f Restore Foundry chat after cancellation and make delivery outcomes visible
+

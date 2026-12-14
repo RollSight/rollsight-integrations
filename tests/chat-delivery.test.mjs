@@ -48,17 +48,22 @@ test('percentile pair reaches direct chat as an evaluated d100, including 00 plu
 test('cancelled prompt never turns a late desktop delivery into an unsolicited chat roll', async () => {
     const integration = new RollSightIntegration();
     integration.setting = () => true;
+    let clock = 1000;
+    integration.session.now = () => clock;
     integration.session.join('player');
     const resolver = { registerResult() { throw new Error('late result reached resolver'); },
         fulfillable: new Map([['die', { method: 'rollsight', term: { faces: 20 } }]]) };
     const request = integration.session.track(resolver);
     integration.proofs.set(request.id, ['proof']);
+    // The result was sent before cancellation and reached the game afterwards.
+    const data = { roll_id: 'late', timestamp: clock, dice: [{ shape: 'd20', value: 7 }] };
+    clock += 10;
     integration.cancelRequest(resolver);
     assert.equal(integration.session.requests.size, 0);
     assert.equal(integration.proofs.has(request.id), false);
     integration.refreshPrompts = () => {};
     integration.createFoundryRoll = () => { throw new Error('late result reached chat fallback'); };
-    const data = { roll_id: 'late', timestamp: Date.now(), dice: [{ shape: 'd20', value: 7 }] };
+    clock += 10;
     assert.equal(await integration.handleRoll({ ...data, request_id: request.id }), null);
     assert.equal(await integration.handleRoll({ ...data, roll_id: 'uncorrelated-late' }), null);
 });

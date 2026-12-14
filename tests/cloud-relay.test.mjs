@@ -1,9 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CloudRelay } from '../rollsight-integration/cloud-relay.js';
-const response = events => ({ ok: true, json: async () => ({ events }) });
+const response = events => ({ ok: true, json: async () => ({ scoped_audience: 1, events }) });
 const options = { base: 'https://example.test/api', bearer: 'TESTCODE', scope: 'test-player', sinceTime: 100 };
 const storage = () => { const map = new Map(); return { getItem: k => map.get(k), setItem: (k,v) => map.set(k,v) }; };
+
+test('elected tab retries a contended browser lock and cancels when it loses leadership', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    try {
+        for (const cancelled of [false,true]) {
+            let attempts = 0, polls = 0;
+            const states = [];
+            const relay = new CloudRelay({
+                storage: storage(), fetcher: async () => { polls++; return response([]); },
+                status: state => {
+                    states.push(state);
+                    if (cancelled || state === 'Connected') relay.stop();
+                }
+            });
+            const locks = { request: async (key, opts, handler) => {
+                assert.equal(key, 'rollsight.consumer.test-player');
+                assert.equal(opts.ifAvailable, true);
+                return handler(++attempts === 1 ? null : {});
+            }};
+            Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks}});
+            await relay.start(options);
+            assert.equal(polls, cancelled ? 0 : 1);
+            assert.equal(attempts, cancelled ? 1 : 2);
+            assert.deepEqual(states, cancelled ? ['AnotherTab'] : ['AnotherTab','Connected']);
+        }
+    } finally {
+        if (original) Object.defineProperty(globalThis,'navigator',original);
+        else delete globalThis.navigator;
+    }
+});
 
 test('late response after leave cannot deliver or advance cursor', async () => {
     let resolve; const delivered = []; const store = storage();
@@ -56,4 +86,27 @@ test('failed delivery is fetched again without advancing the saved cursor', asyn
     await second.start(options);
     assert.equal(delivered, 1);
     assert.equal(store.getItem('rollsight.cursor.v2.test-player'), '1');
+});
+
+test('an unsupported relay cannot deliver a probe, advance a cursor or go online', async () => {
+    for (const marker of [undefined, false, true, '1', 0, 2]) {
+        const states = [], events = [], checkpoints = [];
+        let requested;
+        const relay = new CloudRelay({
+            storage: storage(),
+            fetcher: async url => {
+                requested = new URL(url).searchParams.get('scoped_audience');
+                return {ok:true, json:async()=>({scoped_audience:marker, events:[
+                    {seq:1,payload:{type:'audience_probe',timestamp:101}}
+                ]})};
+            },
+            deliver: p => events.push(p), checkpoint: seq => checkpoints.push(seq),
+            status: key => { states.push(key); relay.stop(); }
+        });
+        await relay.start(options);
+        assert.equal(requested,'1');
+        assert.deepEqual(states,['Reconnecting']);
+        assert.deepEqual(events,[]);
+        assert.deepEqual(checkpoints,[]);
+    }
 });

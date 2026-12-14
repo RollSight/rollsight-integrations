@@ -23,7 +23,7 @@ export class CloudRelay {
                 const abort = () => request.abort();
                 signal.addEventListener('abort', abort, { once: true });
                 try {
-                    const response = await this.fetcher(`${base}/rollsight-room/events?since_seq=${cursor}&wait_ms=20000`, {
+                    const response = await this.fetcher(`${base}/rollsight-room/events?since_seq=${cursor}&wait_ms=20000&scoped_audience=1`, {
                         headers: { Authorization: `Bearer ${bearer}` }, cache: 'no-store', credentials: 'omit', signal: request.signal
                     });
                     if (!current()) return;
@@ -35,7 +35,9 @@ export class CloudRelay {
                     }
                     const data = await response.json();
                     if (!current()) return;
-                    if (!Array.isArray(data.events)) throw new Error('Invalid relay response');
+                    if (data.scoped_audience !== 1 || !Array.isArray(data.events)) {
+                        throw new Error('Incompatible relay response');
+                    }
                     const events = [...data.events].sort((a, b) => a.seq - b.seq);
                     for (const event of events) {
                         if (!current()) return;
@@ -69,11 +71,19 @@ export class CloudRelay {
         };
         // Avoid two tabs consuming the same physical dice as the same Foundry user.
         if (globalThis.navigator?.locks?.request) {
-            await navigator.locks.request(`rollsight.consumer.${scope}`, { ifAvailable: true }, async lock => {
-                if (!current()) return;
-                if (!lock) { this.status('AnotherTab'); return; }
-                await loop();
-            });
+            // The elected receiver may arrive before the previous tab finishes
+            // aborting its poll. Retry only lock contention, never credentials.
+            while (current()) {
+                const busy = await navigator.locks.request(`rollsight.consumer.${scope}`, { ifAvailable: true }, async lock => {
+                    if (!current()) return false;
+                    if (!lock) return true;
+                    await loop();
+                    return false;
+                });
+                if (!busy || !current()) return;
+                this.status('AnotherTab');
+                await abortableDelay(500, signal);
+            }
         } else {
             await loop();
         }

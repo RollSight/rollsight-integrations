@@ -64,6 +64,7 @@ test('new prompts activate automatically and rerenders do not steal selection', 
     const old = data(); advance(10); session.remove(b);
     assert.equal(session.selected, a);
     assert.equal(session.fulfill(old).consumed, false);
+    advance(1);
     assert.equal(session.fulfill(data('next')).consumed, true);
 });
 test('a follow-up opened during fulfillment never receives surplus dice from the same throw', () => {

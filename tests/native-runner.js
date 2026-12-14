@@ -34,7 +34,16 @@ async function run() {
         try { const resolver = await timeout(rendered); return { roll, resolver, evaluation }; }
         finally { Hooks.off('renderRollResolver', hook); }
     };
-    const send = async (dice, id = crypto.randomUUID(), extra = {}) => module.handleRoll({ roll_id: id, timestamp: Date.now(), dice, ...extra });
+    const send = async (dice, id = crypto.randomUUID(), extra = {}) => {
+        // A synthetic follow-up can otherwise land in the exact millisecond
+        // when another resolver closed. Real submissions must be newer.
+        const boundary = module.session.cancelledAt;
+        if (boundary != null && Date.now() <= boundary) {
+            await new Promise(resolve => setTimeout(resolve, 2));
+            check(Date.now() > boundary, 'Synthetic clock did not advance past resolver close');
+        }
+        return module.handleRoll({ roll_id: id, timestamp: Date.now(), dice, ...extra });
+    };
     const done = async (item, expected) => {
         await timeout(item.evaluation);
         check(item.roll.total === expected, `total ${item.roll.total}, expected ${expected}`);
@@ -79,7 +88,7 @@ async function run() {
         await test('Let Foundry roll the rest preserves supplied dice',async()=>{
             const item=await start('2d6');await send([{shape:'d6',value:5}]);
             const button=item.resolver.element.querySelector('button[type="submit"]');
-            check(button.textContent.includes('Let Foundry roll the rest'),'Fallback button label is unclear');
+            check(button.textContent.includes(game.i18n.localize('ROLLSIGHT.RollRemaining')),'Fallback button label is unclear');
             button.click();await timeout(item.evaluation);
             check(item.roll.dice[0].results[0].result===5,'Fallback replaced the physical result');
             check(item.roll.total>=6 && item.roll.total<=11,'Fallback did not fill the remaining die');

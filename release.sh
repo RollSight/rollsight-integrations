@@ -24,24 +24,25 @@ if [ -z "$CURRENT" ]; then
   exit 1
 fi
 
-# Bump patch (1.0.2 -> 1.0.3)
-MAJOR=$(echo "$CURRENT" | cut -d. -f1)
-MINOR=$(echo "$CURRENT" | cut -d. -f2)
-PATCH=$(echo "$CURRENT" | cut -d. -f3)
-PATCH=$((PATCH + 1))
-NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
-
-echo "Foundry module release: ${CURRENT} -> ${NEW_VERSION}"
-
-# Update version in module.json (macOS and Linux compatible)
-if sed --version 2>/dev/null | grep -q GNU; then
-  sed -i "s/\"version\": \"${CURRENT}\"/\"version\": \"${NEW_VERSION}\"/" "$MODULE_JSON"
+# A coordinated release must reuse the exact reviewed module, including its
+# download URL. --prepared-sha256 DIGEST skips the bump and rebuild only.
+if [ "${1:-}" = "--prepared-sha256" ]; then
+  python3 "$REPO_ROOT/foundry_module/verify-release-zip.py" "${2:-}"
+  NEW_VERSION="$CURRENT"
+  shift 2
 else
-  sed -i '' "s/\"version\": \"${CURRENT}\"/\"version\": \"${NEW_VERSION}\"/" "$MODULE_JSON"
+  NEW_VERSION="${CURRENT%.*}.$(( ${CURRENT##*.} + 1 ))"
+  echo "Foundry module release: ${CURRENT} -> ${NEW_VERSION}"
+  python3 - "$MODULE_JSON" "$NEW_VERSION" <<'PYTHON'
+import json, pathlib, sys
+path, version = pathlib.Path(sys.argv[1]), sys.argv[2]
+manifest = json.loads(path.read_text(encoding='utf-8'))
+manifest['version'] = version
+manifest['download'] = f'https://github.com/RollSight/rollsight-integrations/releases/download/v{version}/rollsight-integration.zip'
+path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+PYTHON
+  "$BUILD_SCRIPT"
 fi
-
-# Build zip
-"$BUILD_SCRIPT"
 
 # Build release notes (append to RELEASE_NOTES.md)
 RELEASE_DATE="$(date +%Y-%m-%d)"
@@ -90,7 +91,7 @@ if [ "$1" != "-y" ] && [ "$1" != "--yes" ]; then
   echo "Commit and push Foundry module v${NEW_VERSION}? (y/n)"
   read -r CONFIRM
   if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
-    echo "Aborted. Restore version with: sed -i '' 's/${NEW_VERSION}/${CURRENT}/' $MODULE_JSON"
+    echo "Aborted before commit. Review staged manifest and release notes."
     exit 0
   fi
 fi
