@@ -186,6 +186,77 @@ test('paired resolver, current user and selection must all survive the relay wai
     assert.equal(posts, 0);
 });
 
+test('deferred visibility fills only the selected native RollSight prompt, never chat', async t => {
+    const {client, replies, probe, messages} = pairedClient(t, true);
+    const prior = globalThis.foundry;
+    t.after(() => { globalThis.foundry = prior; });
+    const values = [];
+    class RollResolver {
+        roll = {options:{}};
+        fulfillable = new Map([['term', {method:'rollsight', term:{faces:20, number:1}}]]);
+        registerResult(method, shape, value) { values.push([method, shape, value]); return true; }
+    }
+    globalThis.foundry = {applications:{dice:{RollResolver}}};
+    const resolver = new RollResolver();
+    const session = client.session;
+    session.track(resolver);
+    await probe();
+    const route = replies.at(-1).audience;
+    assert.equal(route.kind, 'request');
+    assert.equal(route.visibility, 'self');
+    const deliver = (id, user = 'player') => client.deliver({
+        type:'scoped_roll_v1', timestamp:Date.now(), _rollsightRoom:{recipient_user_id:user},
+        roll:{roll_id:id, audience:route, timestamp:Date.now(), dice:[{shape:'d20',value:17}]}
+    }, id);
+    await deliver('foreign', 'other');
+    resolver.roll.options.messageMode = 'self';
+    assert.notEqual(client.currentAudience().token, route.token);
+    await deliver('changed');
+    delete resolver.roll.options.messageMode;
+    await deliver('accepted');
+    await deliver('accepted');
+    session.cancel(resolver);
+    await deliver('cancelled');
+    assert.equal(client.currentAudience().kind, 'chat');
+    assert.deepEqual(values, [['rollsight','d20',17]]);
+    assert.equal(messages.size, 0);
+    assert.equal(client.proofs.size, 0);
+});
+
+test('deferred visibility cannot override targeting, unknown modes or manual dice', t => {
+    const {client} = pairedClient(t, true);
+    const prior = globalThis.foundry;
+    t.after(() => { globalThis.foundry = prior; });
+    class RollResolver {
+        roll = {options:{}};
+        fulfillable = new Map([['d20', {method:'rollsight'}]]);
+        registerResult() {}
+    }
+    globalThis.foundry = {applications:{dice:{RollResolver}}};
+    const {session} = client;
+    const resolver = new RollResolver();
+    session.track(resolver);
+    const message = {};
+    session.messageConfigs.set(resolver.roll, message);
+    assert.equal(client.currentAudience().visibility, 'self');
+    for (const data of [{blind:true}, {whisper:['gm']}, {private:true}, {whisper:{}}]) {
+        message.data = data;
+        assert.equal(client.currentAudience(), null);
+    }
+    delete message.data;
+    for (const options of [{rollMode:'unknown'}, {messageMode:'gm', rollMode:'public'},
+        {message:{data:{whisper:['gm']}}}, {blind:true}]) {
+        resolver.roll.options = options;
+        assert.equal(client.currentAudience(), null);
+    }
+    resolver.roll.options = {};
+    resolver.fulfillable.get('d20').method = 'manual';
+    assert.equal(client.currentAudience(), null);
+    const lookalike = {...new RollResolver(), registerResult() {}};
+    session.track(lookalike);
+    assert.equal(client.currentAudience(), null);
+});
+
 test('a paired chat edit cannot follow a card whose recipients changed', async () => {
     const card = { isOwner: true, id: 'id', author: { id: 'p' }, whisper: ['gm'], blind: true,
         flags: { 'rollsight-integration': { source: 'rollsight', rollId: 'r' } }, rolls: [] };

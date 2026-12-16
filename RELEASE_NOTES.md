@@ -1,3 +1,9 @@
+## v1.1.96 - 2026-12-16
+
+- Fixed queued chat rolls and quick character-sheet checks getting stuck on “RollSight could not verify who can see this roll.” RollSight now fills the waiting RollSight dice prompt when Foundry determines the audience after rolling. Foundry applies the modifiers and controls who sees the result.
+
+Update **RollSight Real Dice Reader** in Foundry's Add-on Modules, relaunch the world and refresh player tabs. Keep RollSight desktop 2.0.0 installed.
+
 ## v1.1.94 - 2026-11-30
 
 - d10p → d10%.

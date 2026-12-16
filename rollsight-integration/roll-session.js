@@ -6,6 +6,7 @@ const modes = new Map([
     ['blind', 'blind'], ['selfroll', 'self'], ['self', 'self']
 ]);
 const visibilityOf = mode => modes.get(mode) ?? null;
+const resolverOnly = Symbol('resolver-only');
 
 function newRequestId() {
     // Roll options and chat messages can cross client boundaries. A local
@@ -103,8 +104,21 @@ export class RollSession {
         const message = this.messageConfigs.get(roll);
         const modes = [message?.rollMode, message?.messageMode, roll?.options?.messageMode, roll?.options?.rollMode]
             .filter(mode => mode != null).map(visibilityOf);
-        if (message?.data?.blind || message?.data?.whisper?.length) return null;
-        return modes.length && modes.every(mode => mode === modes[0]) ? modes[0] : null;
+        const options = roll?.options;
+        if ([message?.data, message, options, options?.message, options?.message?.data, options?.data].some(data =>
+            data?.blind || data?.private || (data?.whisper != null &&
+                (!Array.isArray(data.whisper) || data.whisper.length)))) return null;
+        if (modes.length) return modes.every(mode => mode === modes[0]) ? modes[0] : null;
+
+        // Core chat rolls and fast-forwarded checks can defer the message mode
+        // until after dice fulfillment. Scope the input to the paired player's
+        // selected RollSight prompt only. Foundry still owns the final audience.
+        const resolver = this.selected;
+        const Resolver = globalThis.foundry?.applications?.dice?.RollResolver;
+        if (roll && this.active && this.destination !== 'chat' && this.requests.has(resolver)
+            && typeof Resolver === 'function' && resolver instanceof Resolver && resolver.roll === roll
+            && !resolver.rollsightCancelled && resolverMethods(resolver, false).has('rollsight')) return resolverOnly;
+        return null;
     }
     audience(mode) {
         if (!this.active || !this.userId) return null;
@@ -113,8 +127,11 @@ export class RollSession {
         const visibility = request ? this.requestVisibility(request.resolver.roll) : visibilityOf(mode);
         if (!visibility) return null;
         this.selection ??= newRequestId();
-        return { token: this.selection, since: this.selectionSince,
-            kind: request ? 'request' : 'chat', visibility };
+        // Distinguish a resolver-only delivery from an explicit self roll, even
+        // if the same prompt gains a mode while a throw is in flight.
+        const deferred = visibility === resolverOnly;
+        return { token: deferred ? `resolver:${this.selection}` : this.selection, since: this.selectionSince,
+            kind: request ? 'request' : 'chat', visibility: deferred ? 'self' : visibility };
     }
     forget(data) {
         if (data.roll_id) this.seen.delete(`roll:${data.roll_id}`);
