@@ -1,3 +1,8 @@
+## 1.1.97
+
+- Deliver direct Foundry rolls faster with RollSight 2.0.1.
+- Restore public replay previews for Foundry-requested rolls and keep private rolls scoped to their original prompts.
+
 ## v1.1.96 - 2026-12-16
 
 - Fixed queued chat rolls and quick character-sheet checks getting stuck on “RollSight could not verify who can see this roll.” RollSight now fills the waiting RollSight dice prompt when Foundry determines the audience after rolling. Foundry applies the modifiers and controls who sees the result.

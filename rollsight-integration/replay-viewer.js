@@ -1,7 +1,7 @@
 /** Read-only chat decoration, registered before either game or stream chat renders. */
 import { buildRollReplayInjectHtml } from './roll-proof-html.js';
 import { bindReplayPreview } from './replay-preview.js';
-import { mergeReplayPayloads } from './replay-correlation.js';
+import { isPublicReplayCard, mergeReplayPayloads, replayRollOptions } from './replay-correlation.js';
 const NS = 'rollsight-integration';
 const setting = key => game.settings.get(NS, key);
 const t = key => game.i18n.format(`ROLLSIGHT.${key}`);
@@ -26,7 +26,16 @@ export function renderReplay(message, html) {
         return;
     }
     const flags = message.flags?.[NS] ?? {};
-    const payloads = mergeReplayPayloads(flags.rollReplayPayloads ?? [], flags.rollReplayPayload);
+    const requested = [];
+    if (isPublicReplayCard(message)) {
+        for (const options of replayRollOptions(message.rolls)) {
+            if (!options.rollsightRequestId || !Array.isArray(options.rollsightPublicReplayUrls)) continue;
+            for (const url of options.rollsightPublicReplayUrls) {
+                requested.push({roll_proof_url: url, roll_proof_pending: true});
+            }
+        }
+    }
+    const payloads = mergeReplayPayloads(flags.rollReplayPayloads ?? [], flags.rollReplayPayload, requested);
     const shown = new Set([...root.querySelectorAll('.rollsight-roll-replay-details')].map(el => el.dataset.rollsightProofUrl));
     for (const payload of payloads) {
         const fragment = buildRollReplayInjectHtml(payload);

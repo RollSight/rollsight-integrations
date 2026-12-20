@@ -55,8 +55,10 @@ export class RollSession {
             request = { id: newRequestId(), resolver, createdAt: this.now() };
             this.requests.set(resolver, request);
             // New Foundry requests take priority, including attack-to-damage transitions.
-            this.selection = null;
-            this.selectionSince = request.createdAt;
+            if (this.destination !== 'chat') {
+                this.selection = null;
+                this.selectionSince = request.createdAt;
+            }
             this.selected = resolver;
             this.changed();
         }

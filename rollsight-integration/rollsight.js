@@ -5,13 +5,16 @@ import { getRollClass, registerFulfillmentMethod, rollDataToFulfillmentPairs, re
 import { RollSession } from './roll-session.js';
 import { CloudRelay } from './cloud-relay.js';
 import { ConsumerCoordinator, deliveryMessageId } from './consumer-coordinator.js';
-import { rollReplaySerializablePayload } from './roll-proof-html.js';
+import { normalizeRollProofUrl, rollReplaySerializablePayload } from './roll-proof-html.js';
 import { registerReplayViewing } from './replay-viewer.js';
-import { correlatedReplayPayloads, mergeReplayPayloads } from './replay-correlation.js';
+import { correlatedReplayPayloads, isPublicReplayCard, mergeReplayPayloads, replayRollOptions } from './replay-correlation.js';
 import { registerObsTurnAutomation } from './obs-turns.js';
 
 export const NS = 'rollsight-integration';
 const CHAT_HISTORY_LIMIT = 500;
+const canOfferPublicReplay = audience => audience?.kind === 'request' &&
+    (audience.visibility === 'public' ||
+        (audience.visibility === 'self' && typeof audience.token === 'string' && audience.token.startsWith('resolver:')));
 export const t = (key, args = {}) => game.i18n.format(`ROLLSIGHT.${key}`, args);
 const notify = key => globalThis.ui?.notifications?.warn(t(key));
 const shortCode = value => /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/i.test(value);
@@ -49,6 +52,8 @@ export class RollSightIntegration {
         this.status = 'Disconnected';
         this.generation = 0;
         this.proofs = new Map();
+        this.publicReplayOffers = new Map();
+        this.publicReplayQueue = Promise.resolve();
     }
     openConnection() { openConnectionPanel(); }
     setting(key) { return game.settings.get(NS, key); }
@@ -105,11 +110,16 @@ export class RollSightIntegration {
             const payloads = this.replayPayloads(document, changes);
             if (payloads.length) changes[`flags.${NS}.rollReplayPayloads`] = payloads;
         });
+        Hooks.on('createChatMessage', document => this.queuePublicReplay(document));
+        Hooks.on('updateChatMessage', (document, changes) => {
+            if (Object.hasOwn(changes, 'rolls')) this.queuePublicReplay(document);
+        });
         this._startAutoWorldLink();
         void this.connect();
     }
     disconnect() {
         this.generation++;
+        this.stopAudienceUpdates();
         this.currentPlayerCode = '';
         this.provisionAbort?.abort();
         this.coordinator?.stop();
@@ -118,6 +128,7 @@ export class RollSightIntegration {
         this.session.leave();
         this.lastDelivery = null;
         this.proofs.clear();
+        this.publicReplayOffers.clear();
         this.history.clear();
         this.amendmentRetries.clear();
         this.setStatus('Disconnected');
@@ -150,8 +161,10 @@ export class RollSightIntegration {
                 socket: game.socket, scope, changed: leader => {
                     if (generation !== this.generation) return;
                     this.relay.stop();
+                    this.stopAudienceUpdates();
                     if (leader) {
                         this.setStatus('Connecting');
+                        this.audienceTimer = setInterval(() => void this.publishAudienceState(), 250);
                         void this.relay.start({ base: this.apiBase, bearer, scope,
                             sinceTime: this.session.startedAt, sinceSeq: coordinator.cursor,
                             deliveryState: busy => coordinator.setBusy(busy) });
@@ -242,6 +255,7 @@ export class RollSightIntegration {
         if (!request) return;
         this.session.cancel(resolver);
         this.proofs.delete(request.id);
+        this.publicReplayOffers.delete(request.id);
     }
     renderPrompt(resolver, element) {
         const root = (element?.nodeType ? element : element?.[0]) ?? resolver.element;
@@ -289,6 +303,7 @@ export class RollSightIntegration {
     }
     refreshPrompts() {
         this.coordinator?.setPriority(this.session.destination === 'chat' ? 3 : this.session.selected ? 2 : this.session.requests.size ? 1 : 0);
+        void this.publishAudienceState();
         Hooks.callAll?.('rollsightConnectionChanged');
         if (!this.session?.active && typeof document !== 'undefined') {
             for (const el of document.querySelectorAll('.rollsight-request-status')) el.textContent = t('Disconnected');
@@ -326,9 +341,53 @@ export class RollSightIntegration {
         for (const key of ['messageMode', 'rollMode']) {
             try { mode = game.settings.get('core', key); if (mode) break; } catch (_) {}
         }
-        const route = this.session.audience(mode);
+        let route = this.session.audience(mode);
+        const previous = this.audienceSelection;
+        if (previous && previous.selection === this.session.selection && previous.visibility !== route?.visibility) {
+            this.session.selection = null;
+            this.session.selectionSince = this.session.now();
+            route = this.session.audience(mode);
+        }
+        this.audienceSelection = {selection: this.session.selection, visibility: route?.visibility};
         // A paired client can decline a voluntary roll without rejecting a pending resolver.
         return route?.kind === 'chat' && !this.acceptsChat() ? null : route;
+    }
+    audienceState() {
+        const route = this.currentAudience();
+        if (canOfferPublicReplay(route)) route.public_replay = true;
+        return route;
+    }
+    stopAudienceUpdates() {
+        clearInterval(this.audienceTimer);
+        this.audienceAbort?.abort();
+        this.audienceAbort = null;
+        this.lastPublishedAudience = undefined;
+        this.audienceRetryAt = 0;
+    }
+    async publishAudienceState() {
+        if (!this.coordinator?.leader || !this.isConnected() || this.audienceAbort
+            || Date.now() < (this.audienceRetryAt ?? 0)) return;
+        const audience = this.audienceState();
+        const serialized = JSON.stringify(audience);
+        if (serialized === this.lastPublishedAudience) return;
+        const controller = this.audienceAbort = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        try {
+            const response = await fetch(this.apiBase + '/rollsight-room/publish', {
+                method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({player_key: this.currentPlayerCode, envelope: {
+                    type: 'audience_state_v1', audience, timestamp: Date.now()
+                }})
+            });
+            if (!response.ok) throw new Error('Audience update rejected');
+            if (!controller.signal.aborted) this.lastPublishedAudience = serialized;
+        } catch {
+            if (this.audienceAbort === controller) this.audienceRetryAt = Date.now() + 1000;
+        } finally {
+            clearTimeout(timeout);
+            if (this.audienceAbort === controller) this.audienceAbort = null;
+        }
     }
     matchesAudience(data) {
         const route = data.audience;
@@ -336,6 +395,8 @@ export class RollSightIntegration {
         return live && route && data._rollsightRoom?.recipient_user_id === this.session.userId
             && route.token === live.token && route.kind === live.kind && route.visibility === live.visibility
             && route.since === live.since && Number.isSafeInteger(data.timestamp) && data.timestamp > live.since
+            && (data.captured_at === undefined || (Number.isSafeInteger(data.captured_at)
+                && data.captured_at > live.since && data.captured_at <= data.timestamp))
             && data.timestamp <= Date.now() + 5000 && Date.now() - data.timestamp < 120000;
     }
     handleRoll(data, current = () => true, retryOnFailure = false) {
@@ -387,6 +448,7 @@ export class RollSightIntegration {
                 const roll = result.request.resolver.roll;
                 if (roll?.options) {
                     roll.options.rollsightRequestId = result.request.id;
+                    this.rememberPublicReplay(result.request.id, roll.options, data);
                     const proof = data.audience ? null : rollReplaySerializablePayload(data);
                     if (proof) this.proofs.set(result.request.id, mergeReplayPayloads(this.proofs.get(result.request.id), proof));
                     while (this.proofs.size > 100) this.proofs.delete(this.proofs.keys().next().value);
@@ -428,6 +490,16 @@ export class RollSightIntegration {
                 if (data.audience) this.cardAudiences.set(message, cardAudience(message, data.audience));
                 while (this.history.size > CHAT_HISTORY_LIMIT) this.history.delete(this.history.keys().next().value);
             }
+            if (data.audience?.visibility === 'public' && data.audience.kind === 'chat'
+                && data.public_delivery_nonce
+                && (!data.public_replay_offer || (data.public_replay_offer.url === data.roll_proof_url
+                    && data.public_replay_offer.nonce === data.public_delivery_nonce))
+                && message.flags?.[NS]?.rollId === data.roll_id) {
+                void this.publishPublicReplayReceipt(message, {
+                    nonce: data.public_delivery_nonce, rollId: data.roll_id
+                }, this.generation).catch(error =>
+                    console.warn('RollSight | Could not confirm public replay card', error?.name));
+            }
             return roll;
         });
         this.deliveryQueue = work.catch(error => { this.reportDelivery('DeliveryError'); console.error('RollSight | Delivery failed', error); notify('DeliveryError'); });
@@ -443,12 +515,12 @@ export class RollSightIntegration {
                 envelope._rollsightRoom?.recipient_user_id !== this.session.userId ||
                 !Number.isSafeInteger(envelope.timestamp) || envelope.timestamp < this.session.startedAt ||
                 Math.abs(Date.now() - envelope.timestamp) > 10000) return;
-            const audience = this.currentAudience();
+            const audience = this.audienceState();
             const response = await fetch(this.apiBase + '/rollsight-room/publish', {
-                method: 'POST', credentials: 'omit', redirect: 'error',
+                method: 'POST', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(3000),
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ player_key: this.currentPlayerCode, envelope: {
-                    type: 'audience_reply', nonce: envelope.nonce, timestamp: Date.now(), audience
+                    type: 'audience_reply', nonce: envelope.nonce, timestamp: Date.now(), audience, route_updates: true
                 } })
             });
             if (!response.ok) throw new Error('Audience reply rejected');
@@ -594,6 +666,64 @@ export class RollSightIntegration {
     }
     async sendTestMessage() { return this.postChatTextFromBridge(t('TestMessage')); }
     async requestRoll() { notify('RequestLocal'); return null; }
+    rememberPublicReplay(requestId, options, data) {
+        const offer = data.public_replay_offer;
+        if (!canOfferPublicReplay(data.audience) || !offer || !/^[a-f0-9]{32}$/.test(offer.nonce) ||
+            typeof data.roll_id !== 'string' || !data.roll_id) return;
+        const url = normalizeRollProofUrl(offer.url);
+        if (!url) return;
+        const offers = this.publicReplayOffers.get(requestId) ?? [];
+        if (offers.length >= 16) return;
+        offers.push({nonce: offer.nonce, rollId: data.roll_id, url,
+            expires: Date.now() + 30_000});
+        this.publicReplayOffers.set(requestId, offers);
+        // Midi-QOL can publish the evaluated roll from the GM client. Preserve
+        // the pending link through serialization without any extra card edit.
+        options.rollsightPublicReplayUrls = offers.map(item => item.url);
+        while (this.publicReplayOffers.size > 100) this.publicReplayOffers.delete(this.publicReplayOffers.keys().next().value);
+    }
+    queuePublicReplay(document) {
+        if (!this.publicReplayOffers.size) return;
+        const generation = this.generation;
+        this.publicReplayQueue = this.publicReplayQueue
+            .then(() => this.confirmPublicReplayCard(document, generation))
+            .catch(error => console.warn('RollSight | Could not confirm public replay card', error?.name));
+    }
+    async confirmPublicReplayCard(document, generation) {
+        const current = () => generation === this.generation && this.pairedPlayerActive() &&
+            game.messages.get(document.id) === document;
+        const publicCard = () => current() && isPublicReplayCard(document);
+        if (!current()) return;
+        const offers = [];
+        for (const options of replayRollOptions(document.rolls)) {
+            const id = options.rollsightRequestId;
+            if (this.publicReplayOffers.has(id)) {
+                const urls = Array.isArray(options.rollsightPublicReplayUrls) ? options.rollsightPublicReplayUrls : [];
+                offers.push(...this.publicReplayOffers.get(id).filter(offer =>
+                    urls.includes(offer.url) && offer.expires > Date.now()));
+                this.publicReplayOffers.delete(id);
+            }
+        }
+        if (!offers.length || !publicCard()) return;
+        for (const offer of offers) {
+            if (!publicCard() || offer.expires <= Date.now()) return;
+            await this.publishPublicReplayReceipt(document, offer, generation);
+        }
+    }
+    async publishPublicReplayReceipt(document, offer, generation) {
+        if (generation !== this.generation || !this.pairedPlayerActive()
+            || game.messages.get(document.id) !== document || !isPublicReplayCard(document)
+            || !/^[a-f0-9]{32}$/.test(offer.nonce) || typeof offer.rollId !== 'string') return;
+        await fetch(this.apiBase + '/rollsight-room/publish', {
+            method: 'POST', credentials: 'omit', redirect: 'error',
+            signal: AbortSignal.timeout(5000),
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({player_key: this.currentPlayerCode, envelope: {
+                type: 'audience_reply', nonce: offer.nonce, audience: null,
+                public_replay_roll_id: offer.rollId, timestamp: Date.now()
+            }})
+        });
+    }
     replayPayloads(document, data) {
         const flags = document.flags?.[NS] ?? {};
         const existing = mergeReplayPayloads(flags.rollReplayPayloads ?? [], flags.rollReplayPayload);
